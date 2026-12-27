@@ -38,6 +38,9 @@ chmod 600; you're warned if it is more open. See the README.
 | message | what it means | what to do |
 |---|---|---|
 | `403 ... requires higher privileges than provided by the access token` | the token lacks a scope for this request. Public pages and files are then fetched without the token, so this shows only for protected material | make a token with `read:everything` too |
+| `the event is opened with an access key, and none was given` | the event needs a key that its group shares, whoever you are | give it once: `git indico ingest --access-key-pass NAME URL`; see the README |
+| `the event is opened with an access key, and the site does not take the one from ...` | the key is for other events, or was changed | give the right one, or correct the `pass` entry |
+| `the site shows you no such event` | there is none of this number, or you may not see it: the site doesn't say which | ask the event's managers for access |
 | `403 ... not in the site's own words: from cloudflare Just a moment...` | a gateway refuses this program's user agent | set `indico.useragent` as above |
 | `events refused: 1234` in the summary | the event is protected, and the token can't see it, or there is no token | `git indico check`; ask the event's managers for access |
 | `indico.tokencommand ...: Error: ... is not in the password store` | `pass` couldn't find the entry | check the `tokenid`; run `pass show ID` yourself (gpg may need your passphrase first) |

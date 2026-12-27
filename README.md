@@ -159,6 +159,28 @@ refused even for public pages, so such requests are retried without it.
 Public events need no token at all. A token is
 never sent to another host (not even on a redirect), and never printed.
 
+**Access keys.** Some events are opened with a key that a group shares. Give it
+once, with `--access-key-pass NAME` (an entry of `pass`), `--access-key KEY`,
+`$INDICO_ACCESS_KEY_PASS_<HOST>` or `$INDICO_ACCESS_KEY_<HOST>`:
+
+```
+git indico ingest --access-key-pass gov/fnal/indico/access-key https://indico.fnal.gov/event/12345/
+```
+
+If it opens the event, it is remembered for the event's category in the
+repository's own `.git/config`, which clones don't get. Events of that
+category are opened with it from then on, by `git annex get` too, and events
+that the category's listing leaves out for want of a key are looked for. You
+can also set it by hand, for a category or for the whole site:
+
+```
+git config --global indico.https://indico.fnal.gov/category/443.accesskeyid gov/fnal/indico/access-key
+```
+
+`accesskeycommand` is what prints the key (default `pass show`), and
+`accesskey` is a key itself, in the clear. In a shared dataset a key itself is
+not remembered, only the name of its entry.
+
 Other settings:
 
 - `indico.useragent`: FNAL's site sits behind Cloudflare, which refuses

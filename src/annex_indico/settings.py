@@ -25,6 +25,8 @@ The token, first found wins:
 4. ``indico.tokenfile``: a file whose first line is the token.  A warning is
    given if anyone but its owner may read it (permissions more open than 600).
 
+The access keys that open some events are in :mod:`.access`.
+
 Without a token only what is public can be had.  A resolved token is
 never printed or logged; :func:`mask` is for showing one.
 """
@@ -37,9 +39,11 @@ import re
 import shlex
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from . import access
 
 log = logging.getLogger(__name__)
 
@@ -57,11 +61,12 @@ class Site:
     user_agent: str | None = None
     pause: float | None = None
     warnings: tuple[str, ...] = ()
+    keys: access.Keys = field(default_factory=access.Keys)
 
     def client(self, **options):
         from .client import Client
         extra = {k: v for k, v in (("user_agent", self.user_agent), ("pause", self.pause)) if v is not None}
-        return Client(self.url, token=self.token, **extra, **options)
+        return Client(self.url, token=self.token, keys=self.keys, **extra, **options)
 
 
 def normalize(url: str) -> str:
@@ -86,10 +91,12 @@ def git_config(key: str, url: str, cwd: Path | None = None) -> str | None:
     return value or None
 
 
-def site(url: str, token: str | None = None, cwd: Path | None = None, need_token: bool = True) -> Site:
+def site(url: str, token: str | None = None, cwd: Path | None = None, need_token: bool = True,
+         access_key: str | None = None, access_key_pass: str | None = None) -> Site:
     """The settings of the site at ``url``; the token too, unless ``need_token`` is false."""
     url = normalize(url)
-    found = Site(url, user_agent=git_config("useragent", url, cwd))
+    found = Site(url, user_agent=git_config("useragent", url, cwd),
+                 keys=access.keys(url, access_key, access_key_pass, cwd))
     pause = git_config("pause", url, cwd)
     if pause is not None:
         try:

@@ -17,6 +17,11 @@ every file, which is enough for git-annex to make the key, and the URL is
 recorded as where the remote can get it.  ``git annex get`` downloads them.
 A file the site gives no checksum for is downloaded once, to make its key.
 
+An event that needs an access key is opened with one if there is one (see
+:mod:`.access`), and the key is then remembered for the event's category.
+The listing of a category leaves such events out; where a key was given or
+is known, they are looked for on the category's own page.
+
 Nothing is committed unless a message is given; the changes are staged.
 """
 
@@ -28,12 +33,12 @@ import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from . import access, settings, share, tree
 from . import repo as git
-from . import settings, share, tree
 from .client import IndicoError
 
 log = logging.getLogger(__name__)
@@ -72,6 +77,9 @@ class Options:
     prefix: str | None = None
     remote: str | None = None
     token: str | None = None
+    #: An access key for events that need one: the name of an entry of ``pass``, or itself.
+    access_key_pass: str | None = None
+    access_key: str | None = None
     since: date | None = None
     until: date | None = None
     #: For a category: also each event listed in it (else only the listing).
@@ -95,6 +103,8 @@ class Report:
     files: dict[str, int] = field(default_factory=dict)
     written: list[str] = field(default_factory=list)
     denied: dict[str, str] = field(default_factory=dict)
+    #: Those of ``denied`` that need an access key which is not there.
+    locked: set[str] = field(default_factory=set)
     requests: int = 0
     warnings: list[str] = field(default_factory=list)
 
@@ -108,6 +118,8 @@ class Report:
                 f"{self.requests} requests")
         if self.denied:
             line += f"; {len(self.denied)} events refused: {', '.join(sorted(self.denied))}"
+        if self.locked:
+            line += f" ({len(self.locked)} need an access key)"
         return line
 
 
@@ -167,7 +179,8 @@ def ingest(
 
 
 def _site(top: Path, base: str, targets: list[Target], options: Options, progress) -> Report:
-    site = settings.site(base, token=options.token, cwd=top)
+    site = settings.site(base, token=options.token, cwd=top, access_key=options.access_key,
+                         access_key_pass=options.access_key_pass)
     report = Report(site=base, prefix=options.prefix or tree.site_prefix(base))
     report.warnings.extend(site.warnings)
     for w in site.warnings:
@@ -196,6 +209,9 @@ def _site(top: Path, base: str, targets: list[Target], options: Options, progres
                 listed = {}
                 for e in client.events(t.number, options.since, options.until, "events", paths=paths):
                     listed[str(e["id"])] = e
+                hidden = unlisted(client, t.number, options.since, options.until, listed, paths,
+                                  report.warnings.append)
+                listed.update({str(n): e for n, e in hidden.items()})
                 file = tree.category_dir(t.number) / tree.CATEGORY_JSON
                 old = _read_json(root / file)
                 if info is None:
@@ -210,8 +226,10 @@ def _site(top: Path, base: str, targets: list[Target], options: Options, progres
                 events.setdefault(t.number, None)
         for count, number in enumerate(events, 1):
             progress(f"event {number} ({count} of {len(events)})")
-            record = client.event(number)
+            here = _read_json(root / tree.event_dir(number) / tree.EVENT_JSON) or {}
+            record = client.event(number, category=(here.get("event") or {}).get("categoryId"))
             if record is None:
+                report.warnings.append(client.denied[str(number)])
                 continue
             events[number] = record
             category = str(record.get("categoryId"))
@@ -225,11 +243,14 @@ def _site(top: Path, base: str, targets: list[Target], options: Options, progres
             file = tree.event_dir(number) / tree.EVENT_JSON
             texts[file] = tree.dumps(tree.event_record(base, record, paths))
             report.events += 1
+        if not options.dry_run:
+            report.warnings += remember(top, base, client, [e for e in events.values() if e])
         materials = _materials(top, report, base, [e for e in events.values() if e], options, client)
     except IndicoError as exc:
         raise IngestError(str(exc)) from exc
     finally:
         report.denied = dict(client.denied)
+        report.locked = set(client.denied) & set(client.locked)
         report.requests = client.requests
 
     if options.dry_run:
@@ -249,6 +270,70 @@ def _site(top: Path, base: str, targets: list[Target], options: Options, progres
     olds = git.lookupkeys(top, [m.path for m in changed])
     git.place(top, remote, [(m.path, m.key, m.url, olds.get(m.path)) for m in changed])
     return report
+
+
+def unlisted(client, category: int, since: date | None, until: date | None, listed, paths: dict[str, list[dict]],
+             warn: Callable[[str], None]) -> dict[int, dict]:
+    """The events of a category between two days that its listing left out for want of an access key.
+
+    They are looked for where a key may do: in the category itself if a key was given or is known for the whole
+    site, and in it and those below it that are known to need one.  ``listed`` are the numbers the listing has,
+    and ``paths`` where categories are, as :meth:`.client.Client.events` tells.  An event that none of the keys
+    opens is in the client's ``denied`` and ``locked``.
+    """
+    places = [category] if client.keys.given or any(k.category is None for k in client.keys.known) else []
+    for known in client.keys.categories():
+        path = paths.get(str(known))
+        if known != category and path is None:
+            try:
+                path = client.category(known)["category"].get("path") or []
+            except IndicoError as exc:
+                if exc.status is None:
+                    raise
+                continue
+        if known not in places and (known == category or any(str(s.get("id")) == str(category) for s in path)):
+            places.append(known)
+    out: dict[int, dict] = {}
+    have = {int(n) for n in listed}
+    # the page has whole months
+    first = since.replace(day=1) if since else None
+    last = (until.replace(day=1) + timedelta(days=32)).replace(day=1) - timedelta(days=1) if until else None
+    for place in places:
+        try:
+            missing = client.numbers(place, since, until) - have
+            if missing:
+                missing -= {int(e["id"]) for e in client.events(place, first, last)}
+        except IndicoError as exc:
+            if exc.status is None:
+                raise
+            warn(f"category {place}: events that need an access key could not be looked for: {exc}")
+            continue
+        for number in sorted(missing):
+            event = client.event(number, "events", place)
+            if event is None:
+                if str(number) not in client.locked:  # a key is not what it needs: as good as not listed
+                    client.denied.pop(str(number), None)
+                continue
+            start, end = (str((event.get(k) or {}).get("date") or "") for k in ("startDate", "endDate"))
+            if (until and start > until.isoformat()) or (since and (end or start) < since.isoformat()):
+                continue
+            out[number] = event
+            have.add(number)
+    return out
+
+
+def remember(top: Path, base: str, client, events: list[dict]) -> list[str]:
+    """Keep the access keys that opened events for the events' categories; what there is to tell of it."""
+    told = []
+    shared = bool(share.exposure(top))
+    for event in events:
+        key, category = client.opened.get(str(event["id"])), str(event.get("categoryId"))
+        if key is None or not category.isdigit() or any(
+                k.category == int(category) and k.settings == key.settings for k in client.keys.known):
+            continue
+        client.keys.known.append(access.with_category(key, int(category)))
+        told.append(access.remember(top, base, int(category), key, shared))
+    return [t for t in told if t]
 
 
 def _materials(top: Path, report: Report, base: str, events: list[dict], options: Options, client) -> list[_Material]:

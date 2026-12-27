@@ -27,6 +27,16 @@ bearer token.  ``read:legacy_api`` is the scope the export API needs; files
 of protected events are web pages, which need ``read:everything``.  The
 token goes to this site only: a redirect to another host drops it.
 
+**An access key** opens an event to whoever knows it, signed in or not.  For
+an event that needs one, the export API answers that there is no such event,
+and the event's pages and files answer 200 with a form that asks for the key.
+What the form sends is kept in a session of the site, which the export API
+heeds too, also beside a token.  :meth:`Client.unlock` does what the form
+does, in a session used for nothing but the events it opened.  The site keeps
+answers of its export API for a while *without* regard to the session, so
+what is asked in one has a random parameter: otherwise the site could answer
+from before the key, or give the event to anyone who asks next.
+
 Some sites (FNAL's) put a gateway before Indico that refuses the user
 agents of programs it does not know, so the user agent is a setting.
 """
@@ -38,17 +48,20 @@ import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import time
 from collections.abc import Callable, Iterator
 from datetime import date, timedelta
+from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 from . import __version__
+from .access import AccessKey, AccessKeyError, Keys, names
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +88,19 @@ class IndicoError(Exception):
         self.status = status
 
 
+class KeyNeeded(IndicoError):
+    """What was asked for is in an event that is opened with an access key."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, 403)
+
+
+#: The event a URL's path is in.
+_EVENT = re.compile(r"/event/(\d+)(?:[/.]|$)")
+
+#: As much of a page as is read to see whether it asks for an access key.
+_PAGE = 1 << 20
+
 #: Asks for a file's first byte only: whether it is there, without HEAD.
 _FIRST_BYTE = {"Range": "bytes=0-0"}
 
@@ -94,6 +120,13 @@ class _SafeRedirect(HTTPRedirectHandler):
         return redirected
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    """Take a redirect (to a login page, say) for the answer."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Client:
     """Asks one Indico site for JSON, and for the files attached to things.
 
@@ -110,6 +143,7 @@ class Client:
         retries: int = 4,
         pause: float = 0.2,
         user_agent: str | None = None,
+        keys: Keys | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.base = base.rstrip("/")
@@ -120,9 +154,16 @@ class Client:
         self.user_agent = user_agent or USER_AGENT
         self._sleep = sleep
         self._opener = build_opener(_SafeRedirect)
+        #: With the session that access keys are given in.
+        self._session = build_opener(_SafeRedirect, HTTPCookieProcessor(CookieJar()))
         self.requests = 0
         #: Events that could not be had, by number, and why.
         self.denied: dict[str, str] = {}
+        self.keys = keys or Keys()
+        #: The events opened with an access key, by number, and with which.
+        self.opened: dict[str, AccessKey] = {}
+        #: The events that need an access key and were not opened, and why.
+        self.locked: dict[str, str] = {}
 
     @property
     def authenticated(self) -> bool:
@@ -148,23 +189,21 @@ class Client:
 
     def get(self, path: str, retries: int | None = None, **params: Any) -> Any:
         """The JSON at ``path`` below the site."""
+        if self._event_of(f"/{path}") in self.opened:
+            params["nonce"] = secrets.token_hex(8)  # see the module's docstring
         url = self.url(path, **params)
-
-        def decode(response: Any) -> Any:
-            try:
-                return json.load(response)
-            except json.JSONDecodeError as exc:
-                raise IndicoError(f"{url}: the answer is not JSON: {exc}") from exc
-
-        return self._request(url, decode, "application/json", retries)
+        return self._request(url, _json(url), "application/json", retries)
 
     def head(self, url: str) -> bool:
         """Whether the site would give ``url`` now.
 
         Asked with a GET of its first byte: some sites (indico.bnl.gov) refuse HEAD.
         """
+        def ask() -> bool:
+            return self._request(url, lambda r: not _asks_key(r, url), "*/*", 0, extra=_FIRST_BYTE)
+
         try:
-            return self._request(url, lambda r: True, "*/*", 0, extra=_FIRST_BYTE)
+            return ask() or bool(self.unlock(self._event_of(url)) and ask())
         except IndicoError as exc:
             if exc.status in (401, 403, 404, 410):
                 return False
@@ -172,18 +211,16 @@ class Client:
 
     def public(self, url: str) -> bool:
         """Whether the site gives ``url`` to anyone: asked without credentials, it answers with the
-        thing itself, not a refusal and not a redirect to its login page."""
-        bare = {k: v for k, v in self.headers.items() if k != "Authorization"}
-        saved, self.headers = self.headers, bare
+        thing itself, not a refusal, a redirect to its login page or a form for an access key."""
+        def itself(response: Any) -> bool:
+            return urlsplit(response.geturl()).path == urlsplit(url).path and not _asks_key(response, url)
+
         try:
-            return self._request(url, lambda r: urlsplit(r.geturl()).path == urlsplit(url).path,
-                                 "*/*", 0, extra=_FIRST_BYTE)
+            return self._request(url, itself, "*/*", 0, extra=_FIRST_BYTE, bare=True)
         except IndicoError as exc:
             if exc.status in (401, 403, 404, 410):
                 return False
             raise
-        finally:
-            self.headers = saved
 
     def download(
         self, url: str, target: Path, progress: Callable[[int], None] | None = None
@@ -199,23 +236,84 @@ class Client:
         target.parent.mkdir(parents=True, exist_ok=True)
 
         def save(response: Any) -> tuple[int, str]:
+            chunk = response.read(_PAGE)
+            if _is_key_form(response, chunk, url):
+                raise KeyNeeded(f"{url}: the event is opened with an access key")
             digest, size = hashlib.md5(usedforsecurity=False), 0
             handle, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
             try:
                 with os.fdopen(handle, "wb") as stream:
-                    while chunk := response.read(1 << 20):
+                    while chunk:
                         stream.write(chunk)
                         digest.update(chunk)
                         size += len(chunk)
                         if progress:
                             progress(size)
+                        chunk = response.read(1 << 20)
                 os.replace(temporary, target)
             except BaseException:
                 Path(temporary).unlink(missing_ok=True)
                 raise
             return size, digest.hexdigest()
 
-        return self._request(url, save, "*/*")
+        try:
+            return self._request(url, save, "*/*")
+        except KeyNeeded as exc:
+            number = self._event_of(url)
+            if not self.unlock(number):
+                raise KeyNeeded(self.locked.get(number) or str(exc)) from None
+            return self._request(url, save, "*/*")
+
+    # -- access keys
+
+    def _event_of(self, url: str) -> str:
+        """The number of the event that a URL (or a path) is in; empty if in none."""
+        m = _EVENT.search(urlsplit(url).path)
+        return m[1] if m else ""
+
+    def unlock(self, number: int | str, category: int | str | None = None) -> AccessKey | None:
+        """Open an event with one of the access keys there are, and tell which.
+
+        None if a key is not what the event needs, or if none opens it: then ``locked`` says why.  The key of
+        the event's category is tried first, if that is known.
+        """
+        n = str(number)
+        if not n or n in self.opened or n in self.locked:
+            return self.opened.get(n)
+        page = self.url(f"event/{n}/")
+        try:
+            text = self._request(page, lambda r: r.read(_PAGE).decode("utf-8", "replace"), "text/html", 1,
+                                 bare=True, opener=build_opener(_NoRedirect))
+        except IndicoError as exc:
+            if exc.status is None:
+                raise
+            return None
+        if f"/event/{n}/key-access" not in text:
+            return None
+        form = next((t for t in re.findall(r"<input[^>]*>", text) if 'name="csrf_token"' in t), "")
+        csrf = re.search(r'value="([^"]*)"', form)
+        tried: list[AccessKey] = []
+        problems: list[str] = []
+        for key in self.keys.candidates(category):
+            try:
+                given = {"access_key": key.value(), "csrf_token": csrf[1] if csrf else ""}
+            except AccessKeyError as exc:
+                problems.append(str(exc))
+                continue
+            form_url = self.url(f"event/{n}/key-access")
+            answer = self._request(form_url, _json(form_url), "application/json", 1, "POST",
+                                   {"X-Requested-With": "XMLHttpRequest"}, bare=True, opener=self._session, data=given)
+            if isinstance(answer, dict) and answer.get("valid"):
+                self.opened[n] = key
+                return key
+            tried.append(key)
+        why = f"{page}: the event is opened with an access key"
+        if tried:
+            why += f", and the site does not take the one from {names(tried)}"
+        elif not problems:
+            why += ", and none was given (--access-key-pass NAME)"
+        self.locked[n] = "; ".join([why, *problems])
+        return None
 
     def _request(
         self,
@@ -225,10 +323,23 @@ class Client:
         retries: int | None = None,
         method: str = "GET",
         extra: dict[str, str] | None = None,
+        *,
+        bare: bool = False,
+        opener: Any = None,
+        data: dict[str, str] | None = None,
     ) -> Any:
+        """Ask for ``url`` and give the answer to ``consume``.
+
+        ``bare`` leaves out who is asking: the token, and the session in which access keys were given.
+        ``data`` is sent as a form is.
+        """
+        if opener is None:
+            opened = not bare and self.owns(url) and self._event_of(url) in self.opened
+            opener = self._session if opened else self._opener
+        body = urlencode(data).encode() if data is not None else None
         retries = self.retries if retries is None else retries
         headers = {"Accept": accept, "User-Agent": self.user_agent, **(extra or {})}
-        if self.owns(url):
+        if self.owns(url) and not bare:
             headers.update(self.headers)
         narrow = False  # the token was refused for want of a scope; asking without it
         attempt = -1
@@ -238,9 +349,9 @@ class Client:
                 self._sleep(self.pause)
             self.requests += 1
             log.debug("%s %s", method, url)
-            request = Request(url, headers=headers, method=method)
+            request = Request(url, data=body, headers=headers, method=method)
             try:
-                with self._opener.open(request, timeout=self.timeout) as response:
+                with opener.open(request, timeout=self.timeout) as response:
                     return consume(response)
             except HTTPError as exc:
                 said, own_words = _said(exc)
@@ -291,17 +402,52 @@ class Client:
             raise IndicoError(f"{self.base}: category {number}: not what was expected")
         return answer
 
-    def event(self, number: int | str, detail: str = "sessions") -> dict | None:
-        """One event as the site gives it, or None if there is none to be seen."""
+    def event(self, number: int | str, detail: str = "sessions", category: int | str | None = None) -> dict | None:
+        """One event as the site gives it, or None if there is none to be seen: ``denied`` says why.
+
+        If the event needs an access key, those there are are tried, its category's first if that is known.
+        """
+        n = str(number)
+        self.denied.pop(n, None)
+
+        def ask() -> dict | None:
+            results = self.get(f"export/event/{n}.json", detail=detail).get("results") or []
+            return results[0] if results else None
+
         try:
-            answer = self.get(f"export/event/{number}.json", detail=detail)
+            found = ask()
+            if found is None and n not in self.opened and self.unlock(n, category):
+                found = ask()
         except IndicoError as exc:
             if exc.status is None:
                 raise
-            self.denied[str(number)] = str(exc)
+            self.denied[n] = str(exc)
             return None
-        results = answer.get("results") or []
-        return results[0] if results else None
+        if found is None:
+            self.denied[n] = self.locked.get(n) or (
+                f"{self.url(f'event/{n}/')}: the site shows you no such event (there is none, or you may not see it)")
+        return found
+
+    def numbers(self, category: int | str, since: date | None, until: date | None) -> set[int]:
+        """The numbers of the events on a category's own page, in the months from ``since`` to ``until``.
+
+        Unlike :meth:`events`, this has those that are not shown to you, and leaves out those of the categories
+        below.  It is a web page: see :meth:`category` for what a token needs.
+        """
+        after = f"{since:%Y-%m}" if since else None
+        before = f"{until.replace(day=1) + timedelta(days=32):%Y-%m}" if until else None
+        if not after and not before:
+            before = "2100-01"  # the site wants one of them
+        url = self.url(f"category/{category}/event-list", after=after, before=before)
+
+        def read(response: Any) -> str:
+            try:
+                return json.load(response)["html"]
+            except (ValueError, KeyError, TypeError) as exc:
+                raise IndicoError(f"{url}: not what was expected", 200) from exc
+
+        html = self._request(url, read, "application/json", extra={"X-Requested-With": "XMLHttpRequest"})
+        return {int(n) for n in re.findall(r'href="[^"]*/event/(\d+)/', html)}
 
     def events(
         self,
@@ -363,6 +509,26 @@ def windows(since: date | None, until: date | None, days: int) -> Iterator[tuple
         previous = pieces.pop(-2)
         pieces[-1] = (previous[0], pieces[-1][1])
     yield from pieces
+
+
+def _json(url: str) -> Callable[[Any], Any]:
+    def decode(response: Any) -> Any:
+        try:
+            return json.load(response)
+        except json.JSONDecodeError as exc:
+            raise IndicoError(f"{url}: the answer is not JSON: {exc}") from exc
+    return decode
+
+
+def _is_key_form(response: Any, start: bytes, url: str) -> bool:
+    """Whether an answer, of which ``start`` was read, is the form for the access key of the event ``url`` is in."""
+    m = _EVENT.search(urlsplit(url).path)
+    return bool(m) and "html" in (response.headers.get("Content-Type") or "") and (
+        f"/event/{m[1]}/key-access".encode() in start)
+
+
+def _asks_key(response: Any, url: str) -> bool:
+    return "html" in (response.headers.get("Content-Type") or "") and _is_key_form(response, response.read(_PAGE), url)
 
 
 def _said(exc: HTTPError) -> tuple[str, bool]:

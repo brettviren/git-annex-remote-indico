@@ -19,8 +19,8 @@ file uploaded again keeps its URL, so the URL answering is not enough; the
 checksum the site gives for it must be the key's.
 
 Where what is got may be read by others (a shared dataset, or a shared
-clone of one: see :mod:`.share`), a file the site gives only with a token is
-refused, unless ``indico.shareprotected`` is true for the site: one user's
+clone of one: see :mod:`.share`), a file the site gives only with a token or
+an access key is refused, unless ``indico.shareprotected`` is true for the site: one user's
 token is not to open a protected event's files to everyone in the group.
 """
 
@@ -153,8 +153,8 @@ class IndicoRemote(SpecialRemote):
 
     def _guard(self, key, urls) -> None:
         """Refuse a protected file where others would be able to read it."""
-        if not self.client().authenticated:
-            return  # without a token only what is public can be had anyway
+        if not self.client().authenticated and not self.client().keys:
+            return  # with neither token nor access key, only what is public can be had anyway
         if self._exposure is False:
             try:
                 self._exposure = share.exposure()

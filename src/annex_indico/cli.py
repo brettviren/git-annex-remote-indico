@@ -76,13 +76,19 @@ def cli(verbose: int) -> None:
 @click.option("-n", "--dry-run", is_flag=True, help="Ask the site, say what would change, change nothing.")
 @click.option("-m", "--message", help="Commit with this message (else the changes are only staged).")
 @click.option("--token", help="The site's token (better: indico.tokencommand; see `git indico check`).")
-def ingest(urls, where, prefix, remote, since, until, events, materials, types, max_size, dry_run, message, token):
+@click.option("--access-key-pass", metavar="NAME", help="The entry of pass with the access key that opens an event.")
+@click.option("--access-key", metavar="KEY", help="The access key itself (others may see it in `ps`).")
+def ingest(urls, where, prefix, remote, since, until, events, materials, types, max_size, dry_run, message, token,
+           access_key_pass, access_key):
     """Bring what Indico URLs name into the repository.
 
     A URL of a category takes the category and the events listed in it (and
     in the categories below it), between --since and --until; a URL of an
     event, or of anything in one (a contribution, a file), takes the event.
     Files are registered, not downloaded: get them with `git annex get`.
+
+    Some events are opened with an access key. Give it once: it is then
+    remembered for the event's category, in this repository's .git/config.
 
     \b
       git indico ingest https://indico.bnl.gov/event/27078/
@@ -91,7 +97,10 @@ def ingest(urls, where, prefix, remote, since, until, events, materials, types, 
     from .ingest import IngestError, Options, ingest as run
     from .repo import RepoError
     from .settings import SettingsError
-    options = Options(prefix=prefix, remote=remote, token=token, since=since and since.date(),
+    if access_key and access_key_pass:
+        raise click.UsageError("give --access-key-pass or --access-key, not both")
+    options = Options(prefix=prefix, remote=remote, token=token, access_key=access_key,
+                      access_key_pass=access_key_pass, since=since and since.date(),
                       until=until and until.date(), events=events, materials=materials,
                       types=tuple(t.lstrip(".") for t in types), max_size=_size(max_size), dry_run=dry_run)
     try:
@@ -162,6 +171,9 @@ def check(url, token):
         click.echo(f"warning: {w}", err=True)
     if site.user_agent:
         click.echo(f"user agent: {site.user_agent}")
+    for key in [*([site.keys.given] if site.keys.given else []), *site.keys.known]:
+        whose = "any event" if key.category is None else f"category {key.category}"
+        click.echo(f"access key for {whose}: from {key.source}")
     client = site.client(retries=1)
     try:
         client.get("export/categ/0.json", detail="events", limit=1)
